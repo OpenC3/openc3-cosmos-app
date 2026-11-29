@@ -418,7 +418,7 @@ impl AppState {
         crate::logging::info(APP, "OpenC3 COSMOS control panel ready.");
         // The host microservice operator starts once this first environment
         // check has detected the container runtime (see apply_env).
-        state.pairing = crate::enroll::current_pairing(&state.ctx.paths.root);
+        state.refresh_pairing(cx);
         state.refresh_env(cx);
         state
     }
@@ -480,14 +480,13 @@ impl AppState {
                     changed = true;
                 }
             }
-            if let Ok(status) = op.bridge_status.lock() {
-                if *status != self.bridge_status {
-                    self.bridge_status = status.clone();
-                    // Enrollment, re-enrollment and token pairing all land in
-                    // a status change, so re-read the saved pairing here.
-                    self.pairing = crate::enroll::current_pairing(&self.ctx.paths.root);
-                    changed = true;
-                }
+            let status = op.bridge_status.lock().ok().filter(|s| **s != self.bridge_status).map(|s| s.clone());
+            if let Some(status) = status {
+                self.bridge_status = status;
+                // Enrollment, re-enrollment and token pairing all land in a
+                // status change, so re-read the saved pairing (off-thread).
+                self.refresh_pairing(cx);
+                changed = true;
             }
         }
 
@@ -1261,7 +1260,8 @@ impl AppState {
                         old.stop();
                     }
                     let enabled = settings.bridge_enabled(&ctx.paths.env_file());
-                    (Operator::start(&ctx, retry, enabled), Some(enabled))
+                    let pairing = crate::enroll::current_pairing(&ctx.paths.root);
+                    (Operator::start(&ctx, retry, enabled), Some((enabled, pairing)))
                 }
                 Err(e) => {
                     crate::logging::error("bridge", &format!("Enrollment failed: {e:#}"));
@@ -1273,10 +1273,11 @@ impl AppState {
             .await;
             let _ = this.update(cx, |state, cx| {
                 state.bridge_pairing = false;
-                if let Some((operator, enabled)) = result {
+                if let Some((operator, paired)) = result {
                     state.operator = Some(operator);
-                    if let Some(enabled) = enabled {
+                    if let Some((enabled, pairing)) = paired {
                         state.bridge_operator_enabled = enabled;
+                        state.pairing = pairing;
                     }
                 }
                 state.operator_settled(cx);
@@ -1311,13 +1312,43 @@ impl AppState {
     /// then auto-enrolled again; a remote one needs a new token.
     pub fn confirm_unpair(&mut self, cx: &mut Cx<Self>) {
         self.unpair_confirm = false;
-        if let Err(e) = crate::enroll::unpair(&self.ctx.paths.root) {
-            crate::logging::error("bridge", &format!("Unpair failed: {e:#}"));
-        }
-        self.pairing = crate::enroll::current_pairing(&self.ctx.paths.root);
-        self.bridge_status = BridgeConnectionStatus::default();
-        self.restart_operator(false, cx);
         cx.notify();
+        let root = self.ctx.paths.root.clone();
+        cx.spawn(async move |this, cx| {
+            let pairing = run_blocking(move || {
+                if let Err(e) = crate::enroll::unpair(&root) {
+                    crate::logging::error("bridge", &format!("Unpair failed: {e:#}"));
+                }
+                crate::enroll::current_pairing(&root)
+            })
+            .await;
+            let _ = this.update(cx, |state, cx| {
+                if let Some(pairing) = pairing {
+                    state.pairing = pairing;
+                }
+                state.bridge_status = BridgeConnectionStatus::default();
+                state.restart_operator(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-read the saved pairing on a worker (it's a file read) and apply it.
+    fn refresh_pairing(&mut self, cx: &mut Cx<Self>) {
+        let root = self.ctx.paths.root.clone();
+        cx.spawn(async move |this, cx| {
+            let pairing = run_blocking(move || crate::enroll::current_pairing(&root)).await;
+            let _ = this.update(cx, |state, cx| {
+                if let Some(pairing) = pairing {
+                    if state.pairing != pairing {
+                        state.pairing = pairing;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     // ---------------------------------------------------------------------

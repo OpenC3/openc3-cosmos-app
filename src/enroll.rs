@@ -177,6 +177,13 @@ pub fn forget_cached_ticket(root: &Path) {
     }
 }
 
+/// [`connect_bridge`]'s error when a saved manual ticket's peer certificate is
+/// stale. Retrying can't fix it (the ticket needs a new token), so the operator
+/// matches on this to stop retrying and skip its "press Retry" advice.
+pub const STALE_MANUAL_TICKET: &str = "the bridge's identity changed since this token was paired (was \
+     COSMOS reset?) — Unpair, then pair with a new token from Admin → Bridges (a local COSMOS \
+     re-pairs automatically)";
+
 /// How the app is currently paired with a bridge (for the GUI's indicator).
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,10 +381,7 @@ pub fn connect_bridge(ctx: &Context) -> Result<(String, BridgeClient), String> {
                         "bridge",
                         &format!("manual bridge ticket has a stale peer certificate: {first_error:#}"),
                     );
-                    return Err("the bridge's identity changed since this token was paired (was COSMOS \
-                         reset?) — Unpair, then pair with a new token from Admin → Bridges \
-                         (a local COSMOS re-pairs automatically)"
-                        .to_string());
+                    return Err(STALE_MANUAL_TICKET.to_string());
                 }
             }
             Err(connection_error(first_error))

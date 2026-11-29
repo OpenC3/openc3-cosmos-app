@@ -1023,6 +1023,12 @@ impl MicroserviceOperator {
                 self.apply_connection(ticket, client);
                 log_info("bridge", "Paired with COSMOS");
             }
+            Err(reason) if reason == crate::enroll::STALE_MANUAL_TICKET => {
+                // Needs a new token, not a retry: stop for this up-session and
+                // keep the Unpair instruction as-is.
+                self.enroll_attempts = BRIDGE_MAX_ATTEMPTS;
+                self.unpaired_reason = Some(reason);
+            }
             Err(reason) => {
                 let gave_up = self.enroll_attempts >= BRIDGE_MAX_ATTEMPTS;
                 self.unpaired_reason = Some(if gave_up {
@@ -1848,6 +1854,33 @@ mod tests {
         op.microservices = current;
         op.previous_microservices = previous;
         op
+    }
+
+    fn failing_connect(op: &mut MicroserviceOperator, reason: &'static str) {
+        op.set_bridge_connector(
+            Box::new(move || Err(reason.to_string())),
+            Box::new(|| crate::monitor::CosmosReadiness::Up(BRIDGE_WARMUP * 2)),
+        );
+        for _ in 0..BRIDGE_MAX_ATTEMPTS {
+            op.next_bridge_check = Instant::now();
+            op.maybe_connect();
+        }
+    }
+
+    #[test]
+    fn transient_enroll_failures_give_up_with_retry_advice() {
+        let mut op = operator_with(ConfigMap::new(), ConfigMap::new());
+        failing_connect(&mut op, "hub unreachable");
+        assert_eq!(op.enroll_attempts, BRIDGE_MAX_ATTEMPTS);
+        assert!(op.unpaired_reason.as_deref().unwrap().contains("press Retry"));
+    }
+
+    #[test]
+    fn stale_manual_ticket_stops_retrying_without_retry_advice() {
+        let mut op = operator_with(ConfigMap::new(), ConfigMap::new());
+        failing_connect(&mut op, crate::enroll::STALE_MANUAL_TICKET);
+        assert_eq!(op.enroll_attempts, BRIDGE_MAX_ATTEMPTS);
+        assert_eq!(op.unpaired_reason.as_deref(), Some(crate::enroll::STALE_MANUAL_TICKET));
     }
 
     #[test]
