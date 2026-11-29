@@ -33,6 +33,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// What an operator restart clears from the saved pairing, applied only after
+/// the old operator has been stopped and joined (it may be mid-enrollment and
+/// would otherwise write the pairing back). Ordered so queued requests merge to
+/// the strongest one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PairingReset {
+    /// Keep the saved pairing.
+    Keep,
+    /// Drop an auto-enrolled ticket so enrollment re-runs (a manual token is kept).
+    AutoTicket,
+    /// Unpair: drop the saved pairing, manual tokens included.
+    All,
+}
+
 /// Log source name for the app's own messages.
 const APP: &str = "openc3-cosmos-app";
 
@@ -237,8 +251,8 @@ pub struct AppState {
     operator: Option<Operator>,
     /// An operator start/stop/restart (or pairing) is running on a worker.
     operator_busy: bool,
-    /// A restart requested while another was in flight (`true` = re-enroll).
-    operator_restart_pending: Option<bool>,
+    /// A restart requested while another was in flight.
+    operator_restart_pending: Option<PairingReset>,
     /// Whether the running operator was started with the bridge enabled.
     bridge_operator_enabled: bool,
     /// Whether the context the operator was last started with had a container
@@ -254,6 +268,9 @@ pub struct AppState {
     /// The saved bridge pairing (refreshed when the bridge status changes and
     /// after pairing/unpairing); `None` when unpaired.
     pub pairing: Option<crate::enroll::Pairing>,
+    /// Bumped by every pairing mutation (start and finish), so a background
+    /// read that started before it is discarded instead of applied.
+    pairing_gen: u64,
     /// The "Unpair from COSMOS?" confirmation is open.
     pub unpair_confirm: bool,
 
@@ -387,6 +404,7 @@ impl AppState {
             microservices: Vec::new(),
             bridge_status: BridgeConnectionStatus::default(),
             pairing: None,
+            pairing_gen: 0,
             unpair_confirm: false,
             log_records: Vec::new(),
             log_generation: u64::MAX,
@@ -500,7 +518,7 @@ impl AppState {
             && self.operator_runtime.is_some()
             && self.bridge_enabled() != self.bridge_operator_enabled
         {
-            self.restart_operator(false, cx);
+            self.restart_operator(PairingReset::Keep, cx);
         }
 
         match self.page {
@@ -613,7 +631,7 @@ impl AppState {
         // context it was started with, so a runtime-less one could never
         // enroll ("No container runtime found").
         if !self.quitting && self.operator_runtime != Some(self.ctx.runtime.is_some()) {
-            self.restart_operator(false, cx);
+            self.restart_operator(PairingReset::Keep, cx);
         }
         self.installed_cosmos = env.installed_cosmos.clone();
         self.env = Some(env);
@@ -995,7 +1013,7 @@ impl AppState {
         if dev_context != self.dev_context_on_open {
             crate::logging::info("bridge", "Development context changed; re-running bridge enrollment");
             self.dev_context_on_open = dev_context;
-            self.restart_operator(true, cx);
+            self.restart_operator(PairingReset::AutoTicket, cx);
         }
         cx.notify();
     }
@@ -1047,7 +1065,7 @@ impl AppState {
             "bridge",
             if disabled { "Bridge functionality disabled" } else { "Bridge functionality enabled" },
         );
-        self.restart_operator(false, cx);
+        self.restart_operator(PairingReset::Keep, cx);
         cx.notify();
     }
 
@@ -1180,20 +1198,20 @@ impl AppState {
     /// (Re)start the host-microservice operator on a worker thread so it picks
     /// up the current context (e.g. after a Development-mode compose-context
     /// switch). The old operator is stopped and joined first so two never run
-    /// against the same bridge. When `reenroll`, an auto-enrolled ticket is
-    /// dropped first so enrollment re-runs against the new context (a manual
-    /// token is preserved; see `forget_cached_ticket`). Requests made while one
-    /// is in flight are queued and run afterwards.
-    pub fn restart_operator(&mut self, reenroll: bool, cx: &mut Cx<Self>) {
+    /// against the same bridge; `reset` is then applied to the saved pairing
+    /// (see [`PairingReset`]) before the new one starts. Requests made while
+    /// one is in flight are queued and run afterwards.
+    pub fn restart_operator(&mut self, reset: PairingReset, cx: &mut Cx<Self>) {
         if self.quitting {
             return;
         }
         if self.operator_busy {
-            let pending = self.operator_restart_pending.unwrap_or(false);
-            self.operator_restart_pending = Some(pending || reenroll);
+            let pending = self.operator_restart_pending.unwrap_or(PairingReset::Keep);
+            self.operator_restart_pending = Some(pending.max(reset));
             return;
         }
         self.operator_busy = true;
+        self.pairing_gen += 1;
         self.operator_runtime = Some(self.ctx.runtime.is_some());
         let ctx = self.ctx.clone();
         let settings = self.settings.clone();
@@ -1201,20 +1219,28 @@ impl AppState {
         let old = self.operator.take();
         cx.spawn(async move |this, cx| {
             let started = run_blocking(move || {
-                if reenroll {
-                    crate::enroll::forget_cached_ticket(&ctx.paths.root);
-                }
                 if let Some(old) = old {
                     old.stop();
                 }
+                match reset {
+                    PairingReset::Keep => {}
+                    PairingReset::AutoTicket => crate::enroll::forget_cached_ticket(&ctx.paths.root),
+                    PairingReset::All => {
+                        if let Err(e) = crate::enroll::unpair(&ctx.paths.root) {
+                            crate::logging::error("bridge", &format!("Unpair failed: {e:#}"));
+                        }
+                    }
+                }
+                let pairing = crate::enroll::current_pairing(&ctx.paths.root);
                 let enabled = settings.bridge_enabled(&ctx.paths.env_file());
-                (Operator::start(&ctx, retry, enabled), enabled)
+                (Operator::start(&ctx, retry, enabled), enabled, pairing)
             })
             .await;
             let _ = this.update(cx, |state, cx| {
-                if let Some((operator, enabled)) = started {
+                if let Some((operator, enabled, pairing)) = started {
                     state.operator = Some(operator);
                     state.bridge_operator_enabled = enabled;
+                    state.set_pairing(pairing);
                 }
                 state.operator_settled(cx);
             });
@@ -1227,8 +1253,8 @@ impl AppState {
         self.operator_busy = false;
         if self.quitting {
             self.finish_quit(cx);
-        } else if let Some(reenroll) = self.operator_restart_pending.take() {
-            self.restart_operator(reenroll, cx);
+        } else if let Some(reset) = self.operator_restart_pending.take() {
+            self.restart_operator(reset, cx);
         }
         cx.notify();
     }
@@ -1243,6 +1269,7 @@ impl AppState {
         }
         self.bridge_pairing = true;
         self.operator_busy = true;
+        self.pairing_gen += 1;
         self.operator_runtime = Some(self.ctx.runtime.is_some());
         self.settings_open = false;
         self.save_settings();
@@ -1277,7 +1304,7 @@ impl AppState {
                     state.operator = Some(operator);
                     if let Some((enabled, pairing)) = paired {
                         state.bridge_operator_enabled = enabled;
-                        state.pairing = pairing;
+                        state.set_pairing(pairing);
                     }
                 }
                 state.operator_settled(cx);
@@ -1312,36 +1339,27 @@ impl AppState {
     /// then auto-enrolled again; a remote one needs a new token.
     pub fn confirm_unpair(&mut self, cx: &mut Cx<Self>) {
         self.unpair_confirm = false;
+        self.bridge_status = BridgeConnectionStatus::default();
+        self.restart_operator(PairingReset::All, cx);
         cx.notify();
-        let root = self.ctx.paths.root.clone();
-        cx.spawn(async move |this, cx| {
-            let pairing = run_blocking(move || {
-                if let Err(e) = crate::enroll::unpair(&root) {
-                    crate::logging::error("bridge", &format!("Unpair failed: {e:#}"));
-                }
-                crate::enroll::current_pairing(&root)
-            })
-            .await;
-            let _ = this.update(cx, |state, cx| {
-                if let Some(pairing) = pairing {
-                    state.pairing = pairing;
-                }
-                state.bridge_status = BridgeConnectionStatus::default();
-                state.restart_operator(false, cx);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    /// Re-read the saved pairing on a worker (it's a file read) and apply it.
+    /// Apply the result of a pairing mutation, superseding any in-flight read.
+    fn set_pairing(&mut self, pairing: Option<crate::enroll::Pairing>) {
+        self.pairing_gen += 1;
+        self.pairing = pairing;
+    }
+
+    /// Re-read the saved pairing on a worker (it's a file read) and apply it,
+    /// unless a pairing mutation started or finished in the meantime.
     fn refresh_pairing(&mut self, cx: &mut Cx<Self>) {
         let root = self.ctx.paths.root.clone();
+        let generation = self.pairing_gen;
         cx.spawn(async move |this, cx| {
             let pairing = run_blocking(move || crate::enroll::current_pairing(&root)).await;
             let _ = this.update(cx, |state, cx| {
                 if let Some(pairing) = pairing {
-                    if state.pairing != pairing {
+                    if state.pairing_gen == generation && state.pairing != pairing {
                         state.pairing = pairing;
                         cx.notify();
                     }
