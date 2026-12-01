@@ -29,7 +29,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, img, px, relative, Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent,
+    div, img, relative, Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent,
     Context as Cx, Div, Entity, Hsla, Image, ImageFormat, IntoElement, PathPromptOptions, Render,
     SharedString, Subscription, Window,
 };
@@ -38,6 +38,52 @@ use std::time::Duration;
 
 /// The app-tile logo shown on the splash and setup pages (embedded PNG).
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/512x512.png");
+/// Logo sizes on the splash and setup pages, in design pixels (see `ui::dp`).
+const SPLASH_LOGO_DP: f32 = 168.;
+const SETUP_LOGO_DP: f32 = 64.;
+
+/// The logo pre-resampled to the exact device-pixel size it's drawn at. GPUI's
+/// image sampler is linear without mipmaps, so drawing the 512px PNG at a
+/// fraction of that size skips source pixels and the thin ring and lettering
+/// come out jagged. Resampled copies are cached per size (zoom × display
+/// scale), so this runs once per size.
+struct LogoCache {
+    source: Option<image::RgbaImage>,
+    sized: std::collections::HashMap<u32, Arc<Image>>,
+}
+
+impl LogoCache {
+    fn new() -> Self {
+        let source = image::load_from_memory(LOGO_PNG).ok().map(|i| i.to_rgba8());
+        Self { source, sized: Default::default() }
+    }
+
+    /// The logo for a square of `device_px` physical pixels.
+    fn get(&mut self, device_px: f32) -> Arc<Image> {
+        let size = device_px.round().max(1.) as u32;
+        if let Some(img) = self.sized.get(&size) {
+            return img.clone();
+        }
+        let bytes = match &self.source {
+            // Downscale with a high-quality filter; at or above the source size
+            // the original is already sharp.
+            Some(src) if size < src.width() => {
+                let resized = image::imageops::resize(src, size, size, image::imageops::FilterType::Lanczos3);
+                let mut png = Vec::new();
+                match image::DynamicImage::ImageRgba8(resized)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
+                {
+                    Ok(()) => png,
+                    Err(_) => LOGO_PNG.to_vec(),
+                }
+            }
+            _ => LOGO_PNG.to_vec(),
+        };
+        let img = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
+        self.sized.insert(size, img.clone());
+        img
+    }
+}
 
 /// Maximum rows rendered in the log table (newest first).
 const MAX_LOG_ROWS: usize = 300;
@@ -68,7 +114,11 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 pub struct MainView {
     state: Entity<AppState>,
-    logo: Arc<Image>,
+    logos: LogoCache,
+    /// This frame's splash / setup logos, resampled for the current zoom and
+    /// display scale (refreshed at the start of each render).
+    splash_logo: Arc<Image>,
+    setup_logo: Arc<Image>,
     log_search: Entity<InputState>,
     cosmos_url: Entity<InputState>,
     enterprise_token: Entity<InputState>,
@@ -148,9 +198,16 @@ impl MainView {
             close_state.update(cx, |state, cx| state.main_window_should_close(cx))
         });
 
+        let mut logos = LogoCache::new();
+        let px_per_dp = ui::px_per_dp(window, cx);
+        let splash_logo = logos.get(SPLASH_LOGO_DP * px_per_dp);
+        let setup_logo = logos.get(SETUP_LOGO_DP * px_per_dp);
+
         Self {
             state,
-            logo: Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG.to_vec())),
+            logos,
+            splash_logo,
+            setup_logo,
             log_search,
             cosmos_url,
             enterprise_token,
@@ -284,8 +341,8 @@ impl MainView {
             .justify_center()
             .gap_6()
             .child(
-                img(self.logo.clone())
-                    .size(px(168.))
+                img(self.splash_logo.clone())
+                    .size(ui::dp(SPLASH_LOGO_DP))
                     .with_animation(
                         "splash-logo",
                         Animation::new(Duration::from_millis(700)).with_easing(gpui_kit::ease_in_out),
@@ -301,8 +358,8 @@ impl MainView {
             )
             .child(
                 div()
-                    .w(px(280.))
-                    .h(px(4.))
+                    .w(ui::dp(280.))
+                    .h(ui::dp(4.))
                     .rounded_full()
                     .bg(color::surface_2())
                     .overflow_hidden()
@@ -476,7 +533,7 @@ impl MainView {
         let log_panel = v_flex()
             .gap_1()
             .p_3()
-            .rounded(px(10.))
+            .rounded(ui::dp(10.))
             .bg(color::surface())
             .border_1()
             .border_color(color::border())
@@ -485,14 +542,14 @@ impl MainView {
             .children(recent[start..].iter().map(|rec| {
                 h_flex()
                     .gap_2()
-                    .child(div().w(px(44.)).flex_shrink_0().text_color(level_color(&rec.level)).child(rec.level.clone()))
+                    .child(div().w(ui::dp(44.)).flex_shrink_0().text_color(level_color(&rec.level)).child(rec.level.clone()))
                     .child(div().flex_1().min_w_0().text_color(color::muted()).child(rec.message.clone()))
             }))
             .when(start == recent.len(), |p| p.child(div().text_color(color::faint()).child("No activity yet.")));
 
         let content = v_flex()
             .w_full()
-            .max_w(px(680.))
+            .max_w(ui::dp(680.))
             .gap_5()
             .py_8()
             .px_6()
@@ -500,7 +557,7 @@ impl MainView {
                 h_flex()
                     .gap_4()
                     .items_center()
-                    .child(img(self.logo.clone()).size(px(64.)))
+                    .child(img(self.setup_logo.clone()).size(ui::dp(SETUP_LOGO_DP)))
                     .child(
                         v_flex()
                             .gap_1()
@@ -630,8 +687,8 @@ impl MainView {
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .size(px(52.))
-                            .rounded(px(14.))
+                            .size(ui::dp(52.))
+                            .rounded(ui::dp(14.))
                             .bg(hero_tint.opacity(0.14))
                             .text_color(hero_tint)
                             .child(Icon::new(icon).large()),
@@ -712,7 +769,7 @@ impl MainView {
             .gap_2p5()
             .items_center()
             .cursor_pointer()
-            .rounded(px(8.))
+            .rounded(ui::dp(8.))
             .on_click(self.act(|s, cx| s.toggle_status(cx)))
             .child(ui::icon_badge(IconName::Container, color::accent()))
             .child(div().text_base().font_semibold().child("Containers"))
@@ -746,18 +803,18 @@ impl MainView {
 
         let mono = ui::mono(cx);
         let mut table = v_flex()
-            .rounded(px(10.))
+            .rounded(ui::dp(10.))
             .border_1()
             .border_color(color::border())
             .overflow_hidden()
             .child(
                 table_header()
                     .child(th("Container").flex_1().min_w_0())
-                    .child(th("Tag").w(px(110.)))
-                    .child(th("Status").w(px(200.)))
-                    .child(th("CPU").w(px(70.)))
-                    .child(th("Memory").w(px(110.)))
-                    .child(th("").w(px(64.))),
+                    .child(th("Tag").w(ui::dp(110.)))
+                    .child(th("Status").w(ui::dp(200.)))
+                    .child(th("CPU").w(ui::dp(70.)))
+                    .child(th("Memory").w(ui::dp(110.)))
+                    .child(th("").w(ui::dp(64.))),
             );
         for (i, c) in visible.iter().enumerate() {
             let (label, tint) = state_style(c);
@@ -766,12 +823,12 @@ impl MainView {
             table = table.child(
                 table_row(i)
                     .child(td_mono(c.service.clone(), &mono).flex_1().min_w_0())
-                    .child(td_mono(c.tag_display().to_string(), &mono).w(px(110.)))
-                    .child(div().w(px(200.)).child(ui::pill(label, tint)))
-                    .child(td_mono(c.cpu_display().to_string(), &mono).w(px(70.)))
-                    .child(td_mono(c.mem_display().to_string(), &mono).w(px(110.)))
+                    .child(td_mono(c.tag_display().to_string(), &mono).w(ui::dp(110.)))
+                    .child(div().w(ui::dp(200.)).child(ui::pill(label, tint)))
+                    .child(td_mono(c.cpu_display().to_string(), &mono).w(ui::dp(70.)))
+                    .child(td_mono(c.mem_display().to_string(), &mono).w(ui::dp(110.)))
                     .child(
-                        div().w(px(64.)).child(
+                        div().w(ui::dp(64.)).child(
                             Button::new(SharedString::from(format!("logs-{}", c.service)))
                                 .xsmall()
                                 .ghost()
@@ -793,11 +850,11 @@ impl MainView {
                 .bg(color::surface_2())
                 .text_xs()
                 .child(div().flex_1().font_semibold().text_color(color::muted()).child("Total"))
-                .child(div().w(px(110.)))
-                .child(div().w(px(200.)))
-                .child(td_mono(cpu_total, &mono).w(px(70.)))
-                .child(td_mono(mem_total, &mono).w(px(110.)))
-                .child(div().w(px(64.))),
+                .child(div().w(ui::dp(110.)))
+                .child(div().w(ui::dp(200.)))
+                .child(td_mono(cpu_total, &mono).w(ui::dp(70.)))
+                .child(td_mono(mem_total, &mono).w(ui::dp(110.)))
+                .child(div().w(ui::dp(64.))),
         );
         card = card.child(table);
         card
@@ -847,10 +904,10 @@ impl MainView {
                 .items_start()
                 .px_3()
                 .py_2()
-                .rounded(px(8.))
+                .rounded(ui::dp(8.))
                 .bg(color::surface_2())
                 .text_sm()
-                .child(div().pt(px(6.)).child(ui::dot(tint)))
+                .child(div().pt(ui::dp(6.)).child(ui::dot(tint)))
                 .child(div().flex_1().min_w_0().text_color(color::muted()).child(message)),
         );
 
@@ -859,18 +916,18 @@ impl MainView {
         }
         let mono = ui::mono(cx);
         let mut table = v_flex()
-            .rounded(px(10.))
+            .rounded(ui::dp(10.))
             .border_1()
             .border_color(color::border())
             .overflow_hidden()
             .child(
                 table_header()
                     .child(th("Microservice").flex_1().min_w_0())
-                    .child(th("State").w(px(110.)))
-                    .child(th("PID").w(px(70.)))
-                    .child(th("Connection").w(px(140.)))
-                    .child(th("Rx").w(px(110.)))
-                    .child(th("Tx").w(px(110.))),
+                    .child(th("State").w(ui::dp(110.)))
+                    .child(th("PID").w(ui::dp(70.)))
+                    .child(th("Connection").w(ui::dp(140.)))
+                    .child(th("Rx").w(ui::dp(110.)))
+                    .child(th("Tx").w(ui::dp(110.))),
             );
         for (i, m) in s.microservices.iter().enumerate() {
             let (state_label, state_tint) =
@@ -884,11 +941,11 @@ impl MainView {
             table = table.child(
                 table_row(i)
                     .child(td_mono(m.name.clone(), &mono).flex_1().min_w_0())
-                    .child(div().w(px(110.)).child(ui::pill(state_label, state_tint)))
-                    .child(td_mono(m.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()), &mono).w(px(70.)))
-                    .child(div().w(px(140.)).child(connection))
-                    .child(td_mono(bytes(m.rxbytes), &mono).w(px(110.)))
-                    .child(td_mono(bytes(m.txbytes), &mono).w(px(110.))),
+                    .child(div().w(ui::dp(110.)).child(ui::pill(state_label, state_tint)))
+                    .child(td_mono(m.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()), &mono).w(ui::dp(70.)))
+                    .child(div().w(ui::dp(140.)).child(connection))
+                    .child(td_mono(bytes(m.rxbytes), &mono).w(ui::dp(110.)))
+                    .child(td_mono(bytes(m.txbytes), &mono).w(ui::dp(110.))),
             );
         }
         card = card.child(table);
@@ -898,7 +955,7 @@ impl MainView {
     /// Everything openc3-cosmos-app logs, newest first, filterable by level and
     /// search, with pause/clear. Modeled on COSMOS' LogMessages.vue.
     fn activity_log(&self, s: &AppState, cx: &App) -> Div {
-        let mut levels = h_flex().gap_0p5().p_0p5().rounded(px(8.)).bg(color::surface_2());
+        let mut levels = h_flex().gap_0p5().p_0p5().rounded(ui::dp(8.)).bg(color::surface_2());
         for level in LogLevelFilter::ALL {
             let selected = s.log_level == level;
             let button = Button::new(SharedString::from(format!("level-{}", level.label())))
@@ -911,7 +968,7 @@ impl MainView {
             .child(div().flex_1())
             .child(levels)
             .child(
-                div().w(px(200.)).child(
+                div().w(ui::dp(200.)).child(
                     Input::new(&self.log_search)
                         .small()
                         .cleanable(true)
@@ -967,12 +1024,12 @@ impl MainView {
                     .gap_3()
                     .items_start()
                     .px_3()
-                    .py(px(3.))
+                    .py(ui::dp(3.))
                     .hover(|row| row.bg(color::surface_2()))
-                    .child(div().w(px(92.)).flex_shrink_0().text_color(color::faint()).child(time))
+                    .child(div().w(ui::dp(92.)).flex_shrink_0().text_color(color::faint()).child(time))
                     .child(
                         div()
-                            .w(px(52.))
+                            .w(ui::dp(52.))
                             .flex_shrink_0()
                             .font_semibold()
                             .text_color(level_color(&rec.level))
@@ -980,7 +1037,7 @@ impl MainView {
                     )
                     .child(
                         div()
-                            .w(px(170.))
+                            .w(ui::dp(170.))
                             .flex_shrink_0()
                             .truncate()
                             .text_color(color::muted())
@@ -999,11 +1056,11 @@ impl MainView {
             .collect();
         let empty = rows.is_empty();
 
-        ui::card().flex_1().min_h(px(260.)).child(header).child(
+        ui::card().flex_1().min_h(ui::dp(260.)).child(header).child(
             div()
                 .flex_1()
                 .min_h_0()
-                .rounded(px(10.))
+                .rounded(ui::dp(10.))
                 .border_1()
                 .border_color(color::border())
                 .bg(color::bg())
@@ -1027,7 +1084,7 @@ impl MainView {
     // ---------------------------------------------------------------------
 
     fn edition_picker(&self, s: &AppState, id: &str) -> Div {
-        let mut picker = h_flex().gap_0p5().p_0p5().rounded(px(8.)).bg(color::surface_2());
+        let mut picker = h_flex().gap_0p5().p_0p5().rounded(ui::dp(8.)).bg(color::surface_2());
         for edition in Edition::ALL {
             let label = match edition {
                 Edition::Core => "Core",
@@ -1153,6 +1210,57 @@ impl MainView {
                 ),
         );
 
+        let zoom = s.settings.zoom;
+        let zoom_hint = if cfg!(target_os = "macos") { "⌘+ / ⌘− / ⌘0" } else { "Ctrl++ / Ctrl+− / Ctrl+0" };
+        let display = settings_section(IconName::ALargeSmall, "Display").child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .child(div().text_sm().child("Zoom"))
+                        .child(div().text_xs().text_color(color::faint()).child(zoom_hint)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("zoom-out")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Minus)
+                                .tooltip("Zoom out")
+                                .disabled(zoom <= crate::settings::ZOOM_LEVELS[0])
+                                .on_click(self.act(|s, cx| s.zoom_out(cx))),
+                        )
+                        .child(
+                            div()
+                                .w(ui::dp(48.))
+                                .text_center()
+                                .text_sm()
+                                .child(format!("{}%", (zoom * 100.).round() as i32)),
+                        )
+                        .child(
+                            Button::new("zoom-in")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Plus)
+                                .tooltip("Zoom in")
+                                .disabled(zoom >= crate::settings::ZOOM_LEVELS[crate::settings::ZOOM_LEVELS.len() - 1])
+                                .on_click(self.act(|s, cx| s.zoom_in(cx))),
+                        )
+                        .child(
+                            Button::new("zoom-reset")
+                                .ghost()
+                                .small()
+                                .label("Reset")
+                                .disabled((zoom - 1.0).abs() < f32::EPSILON)
+                                .on_click(self.act(|s, cx| s.reset_zoom(cx))),
+                        ),
+                ),
+        );
+
         let bridge_enabled = s.bridge_enabled();
         let mut bridge = settings_section(IconName::Cable, "Bridge").child(
             v_flex()
@@ -1202,7 +1310,7 @@ impl MainView {
         let danger = v_flex()
             .gap_3()
             .p_4()
-            .rounded(px(10.))
+            .rounded(ui::dp(10.))
             .border_1()
             .border_color(color::danger().opacity(0.4))
             .bg(color::danger().opacity(0.06))
@@ -1253,6 +1361,7 @@ impl MainView {
             .overflow_y_scrollbar()
             .child(cosmos)
             .child(dev)
+            .child(display)
             .child(updates)
             .child(bridge)
             .child(danger);
@@ -1464,7 +1573,10 @@ impl MainView {
 }
 
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Cx<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Cx<Self>) -> impl IntoElement {
+        let px_per_dp = ui::px_per_dp(window, cx);
+        self.splash_logo = self.logos.get(SPLASH_LOGO_DP * px_per_dp);
+        self.setup_logo = self.logos.get(SETUP_LOGO_DP * px_per_dp);
         let state = self.state.clone();
         let cx: &Cx<Self> = cx;
         let s = state.read(cx);
@@ -1533,7 +1645,7 @@ fn task_banner(task: &super::app_state::RunningTask) -> Div {
         .items_center()
         .px_4()
         .py_3()
-        .rounded(px(10.))
+        .rounded(ui::dp(10.))
         .bg(color::accent().opacity(0.08))
         .border_1()
         .border_color(color::accent().opacity(0.3))
@@ -1618,7 +1730,7 @@ fn table_row(index: usize) -> Div {
         .gap_3()
         .items_center()
         .px_3()
-        .py(px(7.))
+        .py(ui::dp(7.))
         .when(index > 0, |row| row.border_t_1().border_color(color::border()))
         .hover(|row| row.bg(color::surface_2()))
 }
@@ -1663,7 +1775,7 @@ fn update_modal(
             .flex_1()
             .gap_1()
             .p_3()
-            .rounded(px(10.))
+            .rounded(ui::dp(10.))
             .bg(color::surface_2())
             .border_1()
             .border_color(color::border())
@@ -1773,5 +1885,25 @@ fn level_color(level: &str) -> Hsla {
         "WARN" => color::warning(),
         "ERROR" | "FATAL" => color::danger(),
         _ => color::success(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dims(img: &Image) -> (u32, u32) {
+        let decoded = image::load_from_memory(img.bytes()).unwrap();
+        (decoded.width(), decoded.height())
+    }
+
+    #[test]
+    fn logo_resampled_to_device_size_and_cached() {
+        let mut logos = LogoCache::new();
+        let small = logos.get(128.);
+        assert_eq!(dims(&small), (128, 128));
+        assert!(Arc::ptr_eq(&small, &logos.get(127.9)));
+        // At or above the source size the original PNG is used as-is.
+        assert_eq!(dims(&logos.get(672.)), (512, 512));
     }
 }

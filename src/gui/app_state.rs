@@ -1020,6 +1020,30 @@ impl AppState {
 
     /// Text-field edits are persisted when Settings closes, so typing doesn't
     /// queue a write per keystroke.
+    /// Set the UI zoom (clamped), apply it to every window and persist it.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Cx<Self>) {
+        let zoom = crate::settings::clamp_zoom(zoom);
+        if (zoom - self.settings.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.settings.zoom = zoom;
+        super::ui::apply_zoom(zoom, cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn zoom_in(&mut self, cx: &mut Cx<Self>) {
+        self.set_zoom(crate::settings::zoom_in(self.settings.zoom), cx);
+    }
+
+    pub fn zoom_out(&mut self, cx: &mut Cx<Self>) {
+        self.set_zoom(crate::settings::zoom_out(self.settings.zoom), cx);
+    }
+
+    pub fn reset_zoom(&mut self, cx: &mut Cx<Self>) {
+        self.set_zoom(1.0, cx);
+    }
+
     pub fn set_cosmos_url(&mut self, value: String) {
         self.settings.cosmos_url = value;
     }
