@@ -1109,7 +1109,7 @@ impl MainView {
             // Core checkout: always the source of the openc3 Python library;
             // for Core edition also what COSMOS is run from.
             let core_label = if enterprise {
-                "Core development folder (openc3 Python library)"
+                "Core development folder (contains openc3.sh)"
             } else {
                 "Development folder (contains openc3.sh)"
             };
