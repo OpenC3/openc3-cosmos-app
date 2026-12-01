@@ -42,7 +42,7 @@ use std::time::Duration;
 /// operator itself hard-kills children 5s after asking them to stop).
 const EXIT_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 
-actions!(openc3, [Quit]);
+actions!(openc3, [Quit, ZoomIn, ZoomOut, ResetZoom]);
 
 // Lucide icons used beyond gpui-component's default set; only these SVGs are
 // embedded in the binary.
@@ -122,7 +122,7 @@ pub fn launch(root_override: Option<PathBuf>, enterprise: bool) -> anyhow::Resul
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
-        ui::apply_theme(cx);
+        ui::apply_theme(settings.zoom, cx);
         // The tray must be created on the main thread once the platform app is
         // initialized (macOS requires an initialized NSApplication).
         crate::tray::init();
@@ -131,16 +131,48 @@ pub fn launch(root_override: Option<PathBuf>, enterprise: bool) -> anyhow::Resul
         cx.set_global(AppGlobal(state.clone()));
 
         // Quit (⌘Q / the app menu) goes through the graceful shutdown.
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        // Zoom: ⌘ on macOS, Ctrl elsewhere ("secondary"). "=" and "+" both
+        // zoom in so it works with or without Shift.
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("secondary-=", ZoomIn, None),
+            KeyBinding::new("secondary-+", ZoomIn, None),
+            KeyBinding::new("secondary-shift-=", ZoomIn, None),
+            KeyBinding::new("secondary--", ZoomOut, None),
+            KeyBinding::new("secondary-0", ResetZoom, None),
+        ]);
         cx.on_action({
             let state = state.clone();
             move |_: &Quit, cx: &mut App| state.update(cx, |state, cx| state.quit(cx))
         });
-        cx.set_menus(vec![Menu {
-            name: "OpenC3 COSMOS".into(),
-            items: vec![MenuItem::action("Quit OpenC3 COSMOS", Quit)],
-            disabled: false,
-        }]);
+        cx.on_action({
+            let state = state.clone();
+            move |_: &ZoomIn, cx: &mut App| state.update(cx, |state, cx| state.zoom_in(cx))
+        });
+        cx.on_action({
+            let state = state.clone();
+            move |_: &ZoomOut, cx: &mut App| state.update(cx, |state, cx| state.zoom_out(cx))
+        });
+        cx.on_action({
+            let state = state.clone();
+            move |_: &ResetZoom, cx: &mut App| state.update(cx, |state, cx| state.reset_zoom(cx))
+        });
+        cx.set_menus(vec![
+            Menu {
+                name: "OpenC3 COSMOS".into(),
+                items: vec![MenuItem::action("Quit OpenC3 COSMOS", Quit)],
+                disabled: false,
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Actual Size", ResetZoom),
+                    MenuItem::action("Zoom In", ZoomIn),
+                    MenuItem::action("Zoom Out", ZoomOut),
+                ],
+                disabled: false,
+            },
+        ]);
 
         // An exit we didn't initiate (macOS Dock "Quit", logout/shutdown) skips
         // AppState::quit. Stop the host microservices here instead. This is the
@@ -187,8 +219,19 @@ pub fn launch(root_override: Option<PathBuf>, enterprise: bool) -> anyhow::Resul
 }
 
 /// Window options shared by our windows: the custom title bar, a native title
-/// (taskbar / window switcher) and a centered initial size.
+/// (taskbar / window switcher) and a centered initial size. Sizes are design
+/// pixels, scaled by the UI scale (default scale × zoom) so the content fits
+/// as it did at scale 1. GPUI shrinks the initial size to the visible screen;
+/// the minimum is capped the same way so a large zoom can't force a window
+/// bigger than the display.
 fn window_options(title: &str, width: f32, height: f32, min: (f32, f32), cx: &App) -> WindowOptions {
+    let scale = ui::ui_scale(cx);
+    let (width, height) = (width * scale, height * scale);
+    let mut min = (min.0 * scale, min.1 * scale);
+    if let Some(display) = cx.primary_display() {
+        let visible = display.visible_bounds().size;
+        min = (min.0.min(f32::from(visible.width)), min.1.min(f32::from(visible.height)));
+    }
     WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from(title.to_string())),

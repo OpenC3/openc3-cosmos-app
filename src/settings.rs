@@ -83,6 +83,9 @@ pub struct Settings {
     /// version: enabled for 7.4.0+, disabled for older/unknown versions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disable_bridge: Option<bool>,
+    /// UI zoom factor (1.0 = 100%). Scales the GUI's rem size; see
+    /// [`ZOOM_LEVELS`] for the steps ⌘+/⌘− move through.
+    pub zoom: f32,
 }
 
 impl Default for Settings {
@@ -98,6 +101,7 @@ impl Default for Settings {
             skipped_version: String::new(),
             cosmos_skipped_version: String::new(),
             disable_bridge: None,
+            zoom: 1.0,
         }
     }
 }
@@ -109,10 +113,12 @@ impl Settings {
 
     /// Load settings from disk, falling back to defaults on any error.
     pub fn load(ctx: &Context) -> Self {
-        std::fs::read_to_string(Self::path(ctx))
+        let mut settings: Self = std::fs::read_to_string(Self::path(ctx))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.zoom = clamp_zoom(settings.zoom);
+        settings
     }
 
     /// Persist settings to disk (best effort; warns on failure).
@@ -167,9 +173,65 @@ impl Settings {
     }
 }
 
+/// The zoom steps ⌘+ / ⌘− move through (browser-style).
+pub const ZOOM_LEVELS: [f32; 9] = [0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+const ZOOM_EPSILON: f32 = 0.001;
+
+/// Keep a (possibly hand-edited) zoom within the supported range.
+pub fn clamp_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return 1.0;
+    }
+    zoom.clamp(ZOOM_LEVELS[0], ZOOM_LEVELS[ZOOM_LEVELS.len() - 1])
+}
+
+/// The next zoom step above `zoom` (stays at the maximum).
+pub fn zoom_in(zoom: f32) -> f32 {
+    ZOOM_LEVELS
+        .iter()
+        .copied()
+        .find(|&level| level > zoom + ZOOM_EPSILON)
+        .unwrap_or(ZOOM_LEVELS[ZOOM_LEVELS.len() - 1])
+}
+
+/// The next zoom step below `zoom` (stays at the minimum).
+pub fn zoom_out(zoom: f32) -> f32 {
+    ZOOM_LEVELS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&level| level < zoom - ZOOM_EPSILON)
+        .unwrap_or(ZOOM_LEVELS[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_steps() {
+        assert_eq!(zoom_in(1.0), 1.1);
+        assert_eq!(zoom_out(1.0), 0.9);
+        assert_eq!(zoom_in(2.0), 2.0);
+        assert_eq!(zoom_out(0.75), 0.75);
+        // An off-step value snaps to the neighbouring step.
+        assert_eq!(zoom_in(1.3), 1.5);
+        assert_eq!(zoom_out(1.3), 1.25);
+    }
+
+    #[test]
+    fn zoom_clamped() {
+        assert_eq!(clamp_zoom(5.0), 2.0);
+        assert_eq!(clamp_zoom(0.1), 0.75);
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
+        assert_eq!(clamp_zoom(1.25), 1.25);
+    }
+
+    #[test]
+    fn zoom_defaults_when_missing() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.zoom, 1.0);
+    }
 
     #[test]
     fn explicit_bridge_preference_wins_without_an_installed_version() {

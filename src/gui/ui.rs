@@ -15,7 +15,7 @@
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Sizable, StyledExt, Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, rgb, AnyElement, App, Div, Hsla, IntoElement, ParentElement, SharedString, Stateful,
+    div, px, rems, rgb, AnyElement, Rems, Window, App, Div, Hsla, IntoElement, ParentElement, SharedString, Stateful,
     Styled,
 };
 
@@ -81,13 +81,50 @@ pub mod color {
     }
 }
 
-/// Dark theme with the brand palette applied to the stock components.
-pub fn apply_theme(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
+/// The design's base font size: the size every `dp` value was laid out
+/// against. gpui-component sets the window's rem size from `theme.font_size`,
+/// so everything sized in rems scales with it.
+pub const BASE_FONT_SIZE: f32 = 14.;
+
+/// Scale applied at 100% zoom. The design reads small at its native size, so
+/// "100%" is 1.25× the design and the zoom steps scale from there.
+pub const DEFAULT_SCALE: f32 = 1.25;
+
+/// A length in "design pixels": `n` px at a UI scale of 1, scaling with
+/// [`DEFAULT_SCALE`] and the zoom (rem-relative). Use it instead of `px()` for
+/// layout so the UI zooms evenly.
+pub fn dp(n: f32) -> Rems {
+    rems(n / BASE_FONT_SIZE)
+}
+
+/// Logical pixels per design pixel (`dp`): [`DEFAULT_SCALE`] × zoom, read from
+/// the theme font size (the zoomed rem size).
+pub fn ui_scale(cx: &App) -> f32 {
+    f32::from(cx.theme().font_size) / BASE_FONT_SIZE
+}
+
+/// Device pixels per design pixel (`dp`) in `window`: display scale × UI scale.
+pub fn px_per_dp(window: &Window, cx: &App) -> f32 {
+    window.scale_factor() * ui_scale(cx)
+}
+
+/// Scale the theme's font size (= rem size) and radii to `zoom` (on top of
+/// [`DEFAULT_SCALE`]). Theme updates redraw every window, so the main and Logs
+/// windows follow at once.
+pub fn apply_zoom(zoom: f32, cx: &mut App) {
+    let scale = DEFAULT_SCALE * zoom;
     Theme::update(cx, |theme| {
-        theme.font_size = px(14.);
-        theme.radius = px(8.);
-        theme.radius_lg = px(12.);
+        theme.font_size = px(BASE_FONT_SIZE * scale);
+        theme.radius = px(8. * scale);
+        theme.radius_lg = px(12. * scale);
+    });
+}
+
+/// Dark theme with the brand palette applied to the stock components, at `zoom`.
+pub fn apply_theme(zoom: f32, cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    apply_zoom(zoom, cx);
+    Theme::update(cx, |theme| {
         theme.background = color::bg();
         theme.foreground = color::text();
         theme.border = color::border();
@@ -133,7 +170,7 @@ pub fn card() -> Div {
         .bg(color::surface())
         .border_1()
         .border_color(color::border())
-        .rounded(px(12.))
+        .rounded(dp(12.))
         .p_4()
         .gap_3()
 }
@@ -155,8 +192,8 @@ pub fn icon_badge(icon: impl Into<Icon>, tint: Hsla) -> Div {
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .size(px(28.))
-        .rounded(px(7.))
+        .size(dp(28.))
+        .rounded(dp(7.))
         .bg(tint.opacity(0.14))
         .text_color(tint)
         .child(icon.into().small())
@@ -164,7 +201,7 @@ pub fn icon_badge(icon: impl Into<Icon>, tint: Hsla) -> Div {
 
 /// A colored dot status marker.
 pub fn dot(tint: Hsla) -> Div {
-    div().flex_shrink_0().size(px(7.)).rounded_full().bg(tint)
+    div().flex_shrink_0().size(dp(7.)).rounded_full().bg(tint)
 }
 
 /// A rounded status pill: colored dot + label on a tinted background.
@@ -174,7 +211,7 @@ pub fn pill(label: impl Into<SharedString>, tint: Hsla) -> Div {
         .gap_1p5()
         .items_center()
         .px_2()
-        .py(px(2.))
+        .py(dp(2.))
         .rounded_full()
         .bg(tint.opacity(0.13))
         .text_color(tint)
@@ -189,8 +226,8 @@ pub fn tag(label: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
         .px_2()
-        .py(px(1.))
-        .rounded(px(6.))
+        .py(dp(1.))
+        .rounded(dp(6.))
         .bg(color::surface_2())
         .border_1()
         .border_color(color::border())
@@ -210,7 +247,7 @@ pub fn stat_tile(
     // One row (icon, label over value, detail) to keep the dashboard short
     card()
         .flex_1()
-        .min_w(px(200.))
+        .min_w(dp(200.))
         .px_3()
         .py_2p5()
         .child(
@@ -272,14 +309,14 @@ pub fn modal_sized(
         .occlude()
         .child(
             v_flex()
-                .w(px(width))
+                .w(dp(width))
                 .max_w_full()
-                .when_some(height, |card, height| card.h(px(height)))
+                .when_some(height, |card, height| card.h(dp(height)))
                 .max_h_full()
                 .bg(color::surface())
                 .border_1()
                 .border_color(color::border())
-                .rounded(px(14.))
+                .rounded(dp(14.))
                 .shadow_lg()
                 .p_6()
                 .gap_4()
