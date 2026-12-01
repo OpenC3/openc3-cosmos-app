@@ -261,7 +261,6 @@ impl MainView {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(img(self.logo.clone()).size(px(18.)))
                             .child(div().text_sm().font_semibold().child("OpenC3 COSMOS"))
                             .child(
                                 div()
