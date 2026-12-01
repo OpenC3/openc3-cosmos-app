@@ -1133,8 +1133,10 @@ impl MainView {
             }
         }
 
-        let versions = match &s.installed_cosmos {
-            Some(v) => format!("App v{}  ·  COSMOS v{v}", crate::update::current_version()),
+        // Same label as the dashboard: "latest (dev)" in dev mode, "not
+        // installed" when absent, omitted when COSMOS is remote.
+        let versions = match s.cosmos_version_label() {
+            Some(cosmos) => format!("App v{}  ·  COSMOS {cosmos}", crate::update::current_version()),
             None => format!("App v{}", crate::update::current_version()),
         };
         let updates = settings_section(IconName::Download, "Updates").child(
