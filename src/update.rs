@@ -191,8 +191,9 @@ pub fn check_now(cosmos_env: &std::path::Path, enterprise: bool, token: &str) ->
         Err(e) => return CheckOutcome::Failed(format!("{e:#}")),
     }
     match cosmos_check(cosmos_env, enterprise, token) {
-        Some(c) => CheckOutcome::CosmosUpdate(c),
-        None => CheckOutcome::UpToDate,
+        Ok(Some(c)) => CheckOutcome::CosmosUpdate(c),
+        Ok(None) => CheckOutcome::UpToDate,
+        Err(e) => CheckOutcome::Failed(format!("COSMOS update check: {e:#}")),
     }
 }
 
@@ -252,15 +253,39 @@ pub fn installed_cosmos_version(env_path: &std::path::Path) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// A COSMOS release newer than what's installed, or None (not installed, up to
-/// date, or the check failed).
-pub fn cosmos_check(env_path: &std::path::Path, enterprise: bool, token: &str) -> Option<CosmosRelease> {
-    let installed = installed_cosmos_version(env_path)?;
-    let latest = cosmos_latest(enterprise, token).ok()?;
-    if is_newer(&latest.version, &installed) {
-        Some(latest)
-    } else {
-        None
+/// A COSMOS release newer than what's installed, `Ok(None)` when COSMOS isn't
+/// installed or is up to date, or an error when the latest version couldn't be
+/// determined (offline, rate-limited, missing/invalid Enterprise token). Errors
+/// are surfaced rather than swallowed so a failed lookup is never reported as
+/// "up to date".
+pub fn cosmos_check(
+    env_path: &std::path::Path,
+    enterprise: bool,
+    token: &str,
+) -> Result<Option<CosmosRelease>> {
+    let Some(installed) = installed_cosmos_version(env_path) else {
+        return Ok(None);
+    };
+    let latest = cosmos_latest(enterprise, token)?;
+    Ok(is_newer(&latest.version, &installed).then_some(latest))
+}
+
+/// Background-check variant: publish a newer release into `shared`, logging
+/// (at debug, like the app checker) when the lookup fails.
+fn cosmos_check_into(
+    shared: &Arc<Mutex<Option<CosmosRelease>>>,
+    env_path: &std::path::Path,
+    enterprise: bool,
+    token: &str,
+) {
+    match cosmos_check(env_path, enterprise, token) {
+        Ok(Some(rel)) => {
+            if let Ok(mut slot) = shared.lock() {
+                *slot = Some(rel);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => crate::logging::debug("update", &format!("COSMOS release check failed: {e:#}")),
     }
 }
 
@@ -277,11 +302,7 @@ pub fn spawn_cosmos_checker(
 ) {
     std::thread::spawn(move || loop {
         if !dev_mode.load(Ordering::Relaxed) && env_path.exists() {
-            if let Some(rel) = cosmos_check(&env_path, enterprise, &token) {
-                if let Ok(mut slot) = shared.lock() {
-                    *slot = Some(rel);
-                }
-            }
+            cosmos_check_into(&shared, &env_path, enterprise, &token);
         }
         std::thread::sleep(CHECK_INTERVAL);
     });
@@ -298,11 +319,7 @@ pub fn spawn_cosmos_check_once(
 ) {
     std::thread::spawn(move || {
         if env_path.exists() {
-            if let Some(rel) = cosmos_check(&env_path, enterprise, &token) {
-                if let Ok(mut slot) = shared.lock() {
-                    *slot = Some(rel);
-                }
-            }
+            cosmos_check_into(&shared, &env_path, enterprise, &token);
         }
     });
 }
@@ -419,5 +436,23 @@ mod tests {
         assert_eq!(strip_tag("v7.3.0"), "7.3.0");
         assert_eq!(strip_tag("3.4.5"), "3.4.5");
         assert_eq!(strip_tag(""), "");
+    }
+
+    #[test]
+    fn cosmos_check_not_installed_is_ok_none() {
+        let env = std::env::temp_dir().join("openc3-update-test-missing.env");
+        let _ = std::fs::remove_file(&env);
+        assert!(matches!(cosmos_check(&env, true, ""), Ok(None)));
+    }
+
+    #[test]
+    fn cosmos_check_enterprise_without_token_is_error_not_up_to_date() {
+        let dir = std::env::temp_dir().join(format!("openc3-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join(".env");
+        std::fs::write(&env, "OPENC3_TAG=7.5.1\n").unwrap();
+        let err = cosmos_check(&env, true, "  ").unwrap_err();
+        assert!(format!("{err:#}").contains("access token"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
